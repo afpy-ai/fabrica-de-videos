@@ -24,7 +24,7 @@ import azure.cognitiveservices.speech as speechsdk
 
 load_dotenv(find_dotenv())
 
-VISION_MODEL = os.getenv("VISION_MODEL", "gemini-3.8-flash")
+VISION_MODEL = os.getenv("VISION_MODEL", "gemini-2.5-flash")
 gemini_api_key = os.getenv("GEMINI_API_KEY")
 gemini_client = genai.Client(api_key=gemini_api_key) if gemini_api_key else None
 
@@ -80,55 +80,51 @@ DEFAULT_VOICES = [
     {"provider": "elevenlabs", "provider_voice_id": "es-lucia", "name": "Lucía", "gender": "female", "language": "es", "tone": "coloquial"},
 ]
 
-# Cascada de modelos disponibles en tu cuenta para evitar errores 503 / 429
+# Cascada con tus modelos Flash activos (sin el límite de 20/día ni modelos 404)
 FALLBACK_MODELS = [
-    os.getenv("VISION_MODEL", "gemini-3.8-flash"),
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
-    "gemini-flash-latest",
-    "gemini-2.5-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-pro",
+    "gemini-2.5-flash",       # Estable, rápido y con 1.500 peticiones/día
+    "gemini-3.7-flash",       # Clúster de alta capacidad
+    "gemini-3.5-flash",       # Respaldo sólido
+    "gemini-3.1-flash-lite",   # Máxima tolerancia en horas punta
+    "gemini-flash-latest",    # Alias oficial de Google
 ]
 
 
-def _call_gemini_with_retry(prompt: str, max_retries: int = 1, json_mode: bool = True):
+def _call_gemini_with_retry(prompt: str, max_retries_per_model: int = 2, json_mode: bool = True):
     if not gemini_client:
         raise ValueError("GEMINI_API_KEY no está configurada en el archivo .env")
 
     config = types.GenerateContentConfig(response_mime_type="application/json") if json_mode else None
-    
-    modelos_a_probar = []
-    for m in FALLBACK_MODELS:
-        m_clean = m.replace("models/", "").strip()
-        if m_clean and m_clean not in modelos_a_probar:
-            modelos_a_probar.append(m_clean)
-
     ultimo_error = None
 
-    for model_name in modelos_a_probar:
-        try:
-            print(f"[Gemini] Solicitando con {model_name}...", flush=True)
-            return gemini_client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=config
-            )
-        except Exception as e:
-            err_msg = str(e)
-            ultimo_error = e
-            
-            es_fallback = any(k in err_msg for k in [
-                "503", "429", "404", "UNAVAILABLE", "high demand", 
-                "ResourceExhausted", "not found", "no longer available"
-            ])
-            
-            if es_fallback:
-                print(f"[Gemini Fallback] {model_name} no disponible ({err_msg[:75]}...). Pasando al siguiente modelo...", flush=True)
-                continue
-            raise e
+    for model_name in FALLBACK_MODELS:
+        for intento in range(max_retries_per_model):
+            try:
+                print(f"[Gemini] Solicitando guion con {model_name} (intento {intento + 1})...", flush=True)
+                return gemini_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+            except Exception as e:
+                err_msg = str(e)
+                ultimo_error = e
 
-    raise RuntimeError(f"Todos los modelos de la lista de respaldo fallaron. Último error: {ultimo_error}")
+                es_saturacion = any(k in err_msg for k in [
+                    "503", "429", "UNAVAILABLE", "high demand", "ResourceExhausted"
+                ])
+
+                if es_saturacion:
+                    # Espera progresiva de 4s y 8s para dar tiempo al servidor a descongestionarse
+                    espera = 4.0 * (intento + 1)
+                    print(f"[Gemini 503/429] {model_name} con alta demanda. Reintentando en {espera:.0f}s...", flush=True)
+                    time.sleep(espera)
+                    continue
+
+                print(f"[Gemini Fallback] {model_name} descartado ({err_msg[:70]}...). Probando siguiente familia...", flush=True)
+                break
+
+    raise RuntimeError(f"Todos los modelos fallaron tras reintentos. Último error: {ultimo_error}")
 
 
 def _parse_json_safely(text: str) -> dict:
@@ -296,39 +292,62 @@ def limpiar_texto_locucion(texto: str) -> str:
 
 
 def generate_script(title: str, description: str, target_duration_seconds: int, reference_analysis: dict | None) -> list[dict]:
-    style_guide = ""
+    avg_shot = 3.5
     if reference_analysis:
-        style_guide = f"Toma como referencia un ritmo de corte promedio de {reference_analysis.get('avg_shot_seconds', 3.5)}s."
+        avg_shot = float(reference_analysis.get('avg_shot_seconds', 3.5))
+    
+    style_guide = f"Toma como referencia un ritmo de corte promedio de {avg_shot:.1f}s."
 
-    min_palabras = int((target_duration_seconds / 60) * 145)
+    # Constante de locución de Álvaro en Azure (+6% velocidad) -> ~147 ppm
+    PALABRAS_POR_SEGUNDO = 2.45
+    minutos_objetivo = target_duration_seconds / 60.0
+    palabras_objetivo = int(target_duration_seconds * PALABRAS_POR_SEGUNDO)
+    
+    # Margen estricto del +/- 5%
+    min_palabras = int(palabras_objetivo * 0.95)
+    max_palabras = int(palabras_objetivo * 1.05)
+    
+    # Estimación de bloques conversacionales (~35 palabras por bloque)
+    num_bloques_sugerido = max(3, int(palabras_objetivo / 35))
+    planos_estimados = int(target_duration_seconds / avg_shot)
 
     prompt = f"""
     Eres el guionista principal de un canal de divulgación y ensayos visuales de alto rigor técnico.
     Tema: {title}
     Detalles clave: {description}
-    Duración objetivo total: {target_duration_seconds} segundos.
-    {style_guide}
+    Duración objetivo total: EXACTAMENTE {minutos_objetivo:.1f} minutos ({target_duration_seconds} segundos).
+    {style_guide} (El montaje visual final requerirá aproximadamente {planos_estimados} planos).
 
     FILOSOFÍA Y FIRMA DEL CANAL ("CUELLO DE BOTELLA"):
-    1. Debes articular las explicaciones utilizando el concepto de 'cuello de botella' como marco analítico recurrente. Sin embargo, limita estrictamente el uso de la frase exacta "cuello de botella" a un MÁXIMO de 2 veces en todo el guion. Para el resto de ocasiones, usa sinónimos como "limitación crítica", "obstáculo estructural" o "punto de estrangulamiento"
-    2. Identifica siempre el factor limitante de cada sistema y cómo se resuelve o colapsa.
+    1. Articula las explicaciones utilizando el concepto de limitación crítica o punto de estrangulamiento.
+    2. Limita estrictamente el uso de la frase exacta "cuello de botella" a un MÁXIMO de 2 veces en todo el guion (usa sinónimos como "barrera física", "obstáculo estructural" o "punto de fricción").
 
-    REGLAS EDITORIALES Y DE LOCUCIÓN ESTRICTAS:
-    1. EL CAMPO "text" ES EXCLUSIVAMENTE LO QUE EL LOCUTOR DICE PALABRA POR PALABRA.
-    2. TOTALMENTE PROHIBIDO incluir acotaciones visuales, B-roll, direcciones de cámara o notas entre paréntesis.
-    3. EXTENSIÓN OBLIGATORIA: El guion COMPLETO debe tener como MÍNIMO {min_palabras} palabras reales narradas en total.
-    4. HOOK INICIAL (0-5s): Prohibido abrir con saludos o introducciones vacías. Empieza en mitad del clímax con una cifra perturbadora.
-    5. LONGITUD POR BLOQUE: Cada bloque debe tener entre 25 y 40 palabras conversacionales continuas.
-    6. TONO: Ritmo ágil, periodismo de investigación, verbos directos en presente activo.
-    7. ESTRUCTURA: Conflicto inicial -> Revelación de datos poco conocidos -> Consecuencias reales -> Conclusión contundente.
+    CONTROL ESTRICTO DE EXTENSIÓN Y LOCUCIÓN:
+    1. EXTENSIÓN OBLIGATORIA: El guion completo debe tener ENTRE {min_palabras} Y {max_palabras} PALABRAS REALES en total. Queda terminantemente prohibido salirse de este rango.
+    2. ESTRUCTURA EN BLOQUES: Distribuye el texto en aproximadamente {num_bloques_sugerido} bloques cronológicos.
+    3. LONGITUD POR BLOQUE: Cada bloque debe tener entre 25 y 40 palabras conversacionales continuas.
+    4. EL CAMPO "text" ES EXCLUSIVAMENTE LO QUE EL LOCUTOR DICE PALABRA POR PALABRA. Totalmente prohibido incluir B-roll, notas de cámara, corchetes o acotaciones entre paréntesis.
+    5. HOOK INICIAL (0-5s): Comienza de inmediato en el núcleo del conflicto con un dato o contraste revelador, sin introducciones vacías ni saludos.
+    6. TONO: Ágil, analítico, periodismo de investigación, verbos activos en presente.
 
     Divide el guion en bloques cronológicos para la voz en off.
-    Responde ÚNICAMENTE con un JSON válido:
-    {{"blocks": [{{"id": "b1", "order": 1, "text": "...", "estimated_seconds": 13.0}}]}}
+    Responde ÚNICAMENTE con un JSON válido con este formato:
+    {{"blocks": [{{"id": "b1", "order": 1, "text": "Texto exacto que dirá el narrador..."}}]}}
     """
     response = _call_gemini_with_retry(prompt)
     data = _parse_json_safely(response.text)
-    return data.get("blocks", [])
+    blocks = data.get("blocks", [])
+
+    # Postprocesado matemático real: asigna duración exacta y asegura IDs/orden
+    for i, b in enumerate(blocks):
+        texto = b.get("text", "")
+        conteo = len([w for w in texto.split() if w.strip()])
+        b["estimated_seconds"] = round(conteo / PALABRAS_POR_SEGUNDO, 1)
+        b["order"] = i + 1
+        if "id" not in b or not b["id"]:
+            b["id"] = f"b{i+1}"
+
+    return blocks
 
 
 def analizar_estilo_proyecto(tema: str, sinopsis: str) -> dict:
@@ -365,24 +384,83 @@ def generate_storyboard(script: list[dict],
                         estilo_global: str = "Cinematic documentary style, realistic lighting, high detail, 35mm photograph",
                         entidades: dict | None = None) -> list[dict]:
     entidades = entidades or {}
-    prompt = f"""
-    A partir de este guion de locución, genera el desglose de planos (storyboard visual).
-    Estilo visual del proyecto: {estilo_global}
-    Guía de entidades: {json.dumps(entidades, ensure_ascii=False)}
-    Guion: {json.dumps(script, ensure_ascii=False)}
+    
+    if not script:
+        return []
 
-    REGLAS EDITORIALES DE EDICIÓN:
-    1. DURACIÓN: Cada plano DEBE durar entre 2.0 y 3.5 segundos máximo.
-    2. VARIEDAD DE ENCUADRE: Alterna constantemente entre 'extreme close-up', 'medium shot', 'low angle dramatic shot' y 'wide panoramic shot'.
-    3. REGLA ESTRICTA ANTI-TEXTO: TOTALMENTE PROHIBIDO describir texto legible, carteles, titulares o rótulos en monitores.
-    4. PROMPT EN: Termina siempre con: ", {PROMPT_NEGATIVO_FLUX}, 8k resolution, crisp details, sharp focus, high texture detail, cinematic photography, 35mm film aesthetics".
+    # Procesar en lotes de 6 bloques para garantizar 4-5 planos por bloque sin saturar tokens
+    TAMANO_LOTE = 6
+    lotes = [script[i:i + TAMANO_LOTE] for i in range(0, len(script), TAMANO_LOTE)]
+    total_lotes = len(lotes)
+    
+    print(f"\n[Storyboard] Generando plan visual para {len(script)} bloques en {total_lotes} lotes...", flush=True)
 
-    Devuelve para cada plano: id, order, description, prompt_en, shot_type, source, duration_seconds.
-    Responde ÚNICAMENTE con: {{"storyboard": [...]}}
-    """
-    response = _call_gemini_with_retry(prompt)
-    data = _parse_json_safely(response.text)
-    return data.get("storyboard", [])
+    todos_los_planos = []
+    
+    for idx_lote, lote_bloques in enumerate(lotes):
+        inicio_b = idx_lote * TAMANO_LOTE + 1
+        fin_b = inicio_b + len(lote_bloques) - 1
+        
+        # Calcular duración total de este lote para calcular planos necesarios
+        segundos_lote = sum(float(b.get("estimated_seconds", 15.0)) for b in lote_bloques)
+        min_planos_lote = max(len(lote_bloques) * 3, int(segundos_lote / 3.4))
+        max_planos_lote = max(len(lote_bloques) * 5, int(segundos_lote / 2.5))
+
+        print(f"[Storyboard] Procesando lote {idx_lote + 1}/{total_lotes} (bloques {inicio_b} al {fin_b})...", flush=True)
+
+        prompt = f"""
+        Eres un director de fotografía y realizador audiovisual de cine documental.
+        A partir de estos {len(lote_bloques)} bloques de guion narrativo, genera el desglose de planos visuales (storyboard).
+
+        Estilo visual global: {estilo_global}
+        Guía de entidades recurrentes: {json.dumps(entidades, ensure_ascii=False)}
+
+        BLOQUES DE GUION A DESGLOSAR:
+        {json.dumps(lote_bloques, ensure_ascii=False)}
+
+        REGLA DE SUBDIVISIÓN Y RITMO OBLIGATORIA:
+        1. CADA bloque de texto representa entre 12 y 16 segundos de narración.
+        2. ESTÁ TERMINANTEMENTE PROHIBIDO generar un solo plano por bloque. DEBES generar entre 4 y 5 planos visuales complementarios por CADA bloque de texto.
+        3. Para este grupo de bloques, debes generar un TOTAL de entre {min_planos_lote} y {max_planos_lote} planos en total.
+        4. Divide cada idea en una secuencia cinematográfica dinámica:
+           - Toma 1: Plano general panorámico del contexto o entorno.
+           - Toma 2: Plano medio del artefacto, investigador o fenómeno.
+           - Toma 3: Primer plano extremo (macro) de textura o detalle.
+           - Toma 4: Plano contrapicado o ángulo dramático con luz rasante.
+        5. DURACIÓN: Cada plano individual DEBE durar entre 2.5 y 3.5 segundos.
+        6. REGLA ESTRICTA ANTI-TEXTO: TOTALMENTE PROHIBIDO describir texto legible, letreros, pantallas con datos legibles o títulos. Monitores limpios, diagramas abstractos o mapas de calor térmico.
+        7. PROMPT EN: Cada plano debe incluir un prompt descriptivo en inglés y terminar OBLIGATORIAMENTE con: ", {PROMPT_NEGATIVO_FLUX}, 8k resolution, crisp details, sharp focus, high texture detail, cinematic photography, 35mm film aesthetics".
+
+        Responde ÚNICAMENTE con un JSON válido con este formato:
+        {{"storyboard": [
+          {{
+            "description": "Descripción en español de lo que se ve en la escena",
+            "prompt_en": "Detailed scene prompt in English..., {PROMPT_NEGATIVO_FLUX}, 8k resolution, crisp details, sharp focus, high texture detail, cinematic photography, 35mm film aesthetics",
+            "shot_type": "ai_generated",
+            "source": "ai_generated",
+            "duration_seconds": 3.0
+          }}
+        ]}}
+        """
+
+        try:
+            response = _call_gemini_with_retry(prompt)
+            data = _parse_json_safely(response.text)
+            planos_lote = data.get("storyboard", [])
+            print(f"   ✓ Lote {idx_lote + 1} completado: {len(planos_lote)} planos generados.", flush=True)
+            todos_los_planos.extend(planos_lote)
+        except Exception as e:
+            print(f"   ⚠ Error al procesar lote {idx_lote + 1}: {e}. Continuando con el resto...", flush=True)
+
+    # Reasignar orden e identificadores correlativos limpios
+    for i, p in enumerate(todos_los_planos):
+        p["order"] = i + 1
+        p["id"] = f"s{i + 1}"
+        if "duration_seconds" not in p or not p["duration_seconds"]:
+            p["duration_seconds"] = 3.0
+
+    print(f"\n[Storyboard] ✅ Desglose completado con éxito: {len(todos_los_planos)} planos generados en total.", flush=True)
+    return todos_los_planos
 
 
 def construir_prompt_imagen(descripcion_plano: str, estilo_global: str, entidades: dict) -> str:
@@ -425,18 +503,36 @@ def _create_slide_image(text: str, shot_type: str, output_path: Path):
 def _generate_ai_image(prompt_text: str, output_path: Path, max_retries: int = 3):
     if not CF_ACCOUNT_ID or not CF_API_TOKEN:
         raise ValueError("Faltan CLOUDFLARE_ACCOUNT_ID o CLOUDFLARE_API_TOKEN en el .env")
+
+    # 1. SI LA IMAGEN YA EXISTE Y ES VÁLIDA, REUTILIZARLA SIN LLAMAR A LA API
+    if output_path.exists() and output_path.stat().st_size > 30000:
+        try:
+            with Image.open(output_path) as test_img:
+                test_img.verify()
+            print(f"   [Caché] {output_path.name} ya existe en disco. Marcando como lista.", flush=True)
+            return
+        except Exception:
+            pass  # Si el archivo estuviera corrupto, se regenera
+
     clean_prompt = re.sub(r"[^\w\s,.\-]", "", prompt_text).strip()[:800]
-    endpoint = f"[https://api.cloudflare.com/client/v4/accounts/](https://api.cloudflare.com/client/v4/accounts/){CF_ACCOUNT_ID.strip()}/ai/run/{CF_MODEL}"
+    endpoint = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID.strip()}/ai/run/{CF_MODEL.strip()}"
     body_data = json.dumps({"prompt": clean_prompt, "steps": 4}).encode("utf-8")
-    headers = {"Authorization": f"Bearer {CF_API_TOKEN.strip()}", "Content-Type": "application/json", "User-Agent": "FabricaVideos/1.0"}
+    headers = {
+        "Authorization": f"Bearer {CF_API_TOKEN.strip()}",
+        "Content-Type": "application/json",
+        "User-Agent": "FabricaVideos/1.0",
+    }
     FINAL_WIDTH, FINAL_HEIGHT = 1920, 1080
     last_error: Exception | None = None
+
     for attempt in range(max_retries):
-        _esperar_turno_cloudflare()
+        # Pausa de seguridad de 1.5s entre peticiones para respetar los límites de Cloudflare
+        time.sleep(1.5)
         try:
             req = urllib.request.Request(endpoint, data=body_data, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=35) as response:
                 raw_bytes = response.read()
+
             image_bytes = raw_bytes
             try:
                 data = json.loads(raw_bytes.decode("utf-8"))
@@ -447,26 +543,36 @@ def _generate_ai_image(prompt_text: str, output_path: Path, max_retries: int = 3
                         image_bytes = base64.b64decode(data["result"]["image"])
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
-            with Image.open(io.BytesIO(image_bytes)) as img:
-                img.verify()
+
             with Image.open(io.BytesIO(image_bytes)) as img:
                 img_16_9 = _crop_to_16_9(img.convert("RGB"))
                 imagen_final = img_16_9.resize((FINAL_WIDTH, FINAL_HEIGHT), Image.LANCZOS)
                 imagen_final.save(output_path, "PNG")
             return
+
         except urllib.error.HTTPError as err:
             last_error = err
             err_body = err.read().decode("utf-8", errors="ignore")
-            print(f"      [Cloudflare HTTP {err.code}] {err_body[:200]}", flush=True)
-            if attempt < max_retries - 1:
-                time.sleep(4 if err.code == 429 else 2)
+            print(f"      [Cloudflare HTTP {err.code}] {err_body[:180]}", flush=True)
+
+            # Si salta un 429, pausar 20 segundos para que Cloudflare libere el cupo por minuto
+            if err.code == 429:
+                espera = 20 * (attempt + 1)
+                print(f"      [Rate Limit 429] Pausando {espera}s para reanudar cuota de Cloudflare...", flush=True)
+                time.sleep(espera)
+                continue
+            elif attempt < max_retries - 1:
+                time.sleep(3)
                 continue
             raise
+
         except Exception as exc:
             last_error = exc
             if attempt < max_retries - 1:
-                time.sleep(2); continue
+                time.sleep(2)
+                continue
             raise
+
     if last_error:
         raise last_error
 

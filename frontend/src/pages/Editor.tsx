@@ -44,8 +44,6 @@ export default function Editor() {
     api.listVoices().then(setVoices)
   }, [refresh])
 
-  // Polling mientras el proyecto está en un estado "ocupado" (equivalente al
-  // WebSocket de progreso del diseño técnico; aquí, por simplicidad, polling).
   useEffect(() => {
     if (project && BUSY_STATES.includes(project.status)) {
       pollRef.current = window.setInterval(refresh, 1200)
@@ -77,9 +75,18 @@ export default function Editor() {
   const assetsTotal = project.storyboard?.length ?? 0
   const allProvisioned = assetsTotal > 0 && assetsReady + assetsError === assetsTotal
 
+  // --- CÁLCULO DE DURACIÓN REAL A 147 PALABRAS/MINUTO (ÁLVARO EN AZURE +6%) ---
+  const scriptWords = (project.script || []).reduce(
+    (acc, b) => acc + (b.text ? b.text.trim().split(/\s+/).filter(Boolean).length : 0),
+    0
+  )
+  const estimatedDurationSecs = scriptWords > 0 ? Math.round(scriptWords / 2.45) : null
+  const currentMins = Math.round(project.target_duration_seconds / 60)
+  const DURATION_OPTIONS = Array.from(new Set([3, 5, 7, 8, 10, 12, 14, 16, 18, 20, currentMins])).sort((a, b) => a - b)
+
   return (
     <div className="max-w-3xl mx-auto px-6 py-10">
-      <button onClick={() => navigate('/')} className="font-mono text-xs text-muted hover:text-signal mb-6">
+      <button onClick={() => navigate('/')} className="font-mono text-xs text-muted hover:text-signal mb-6 cursor-pointer">
         ← tus vídeos
       </button>
 
@@ -89,16 +96,41 @@ export default function Editor() {
           <StatusBadge status={project.status} />
         </div>
         {project.description && <p className="text-muted text-sm mb-3">{project.description}</p>}
-        <div className="flex flex-wrap gap-2 font-mono text-xs">
+        
+        {/* Cabecera con selector de minutos y estimación precisa */}
+        <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
           <span className="border border-line rounded-full px-2.5 py-1 text-muted">{project.format}</span>
-          <span className="border border-line rounded-full px-2.5 py-1 text-muted">
-            {Math.round(project.target_duration_seconds / 60)} MIN OBJETIVO
-          </span>
+
+          {/* 1. Selector interactivo: cambia los minutos y se guarda en el servidor */}
+          <select
+            value={currentMins}
+            onChange={(e) =>
+              api.updateProject(project.id, { target_duration_seconds: Number(e.target.value) * 60 } as any).then(refresh)
+            }
+            title="Cambiar duración objetivo para el guion"
+            className="bg-panel border border-line rounded-full px-2.5 py-1 text-muted hover:border-signal-dim outline-none transition cursor-pointer"
+          >
+            {DURATION_OPTIONS.map((m) => (
+              <option key={m} value={m} className="bg-panel text-paper">
+                {m} MIN OBJETIVO (~{Math.round(m * 147)} pal.)
+              </option>
+            ))}
+          </select>
+
+          {/* 2. Estimación real según las palabras escritas en el guion */}
+          {estimatedDurationSecs != null && project.actual_duration_seconds == null && (
+            <span className="border border-line rounded-full px-2.5 py-1 text-signal" title="Duración calculada según el guion escrito">
+              ~{formatDuration(estimatedDurationSecs)} ESTIMADO
+            </span>
+          )}
+
+          {/* 3. Duración final confirmada una vez montado el vídeo */}
           {project.actual_duration_seconds != null && (
             <span className="border border-signal-dim rounded-full px-2.5 py-1 text-signal">
               {formatDuration(project.actual_duration_seconds)} REALES
             </span>
           )}
+
           {assetsTotal > 0 && (
             <span className="border border-line rounded-full px-2.5 py-1 text-muted">
               {assetsTotal} PLANOS
@@ -144,7 +176,7 @@ export default function Editor() {
             <button
               onClick={() => run('script', () => api.generateScript(project.id))}
               disabled={busyAction === 'script'}
-              className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition"
+              className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition cursor-pointer"
             >
               {busyAction === 'script' ? 'Generando guion...' : 'Generar guion'}
             </button>
@@ -175,17 +207,25 @@ export default function Editor() {
             <button
               onClick={() => run('storyboard', () => api.generateStoryboard(project.id))}
               disabled={busyAction === 'storyboard'}
-              className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition"
+              className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition cursor-pointer"
             >
               {busyAction === 'storyboard' ? 'Generando plan visual...' : 'Generar plan visual'}
             </button>
           ) : (
             <>
-              <p className="text-sm text-muted mb-3">
-                {project.storyboard.length} planos generados. Revisa el estilo visual y los
-                personajes clave antes de generar el material — así todas las imágenes
-                mantienen la misma estética y los mismos rostros/lugares.
-              </p>
+              <div className="flex items-center justify-between gap-3 mb-3">
+                <p className="text-sm text-muted">
+                  {project.storyboard.length} planos generados. Revisa el estilo visual y los
+                  personajes clave antes de generar el material.
+                </p>
+                <button
+                  onClick={() => run('storyboard', () => api.generateStoryboard(project.id))}
+                  disabled={busyAction === 'storyboard'}
+                  className="bg-signal text-ink font-medium text-xs px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition cursor-pointer whitespace-nowrap"
+                >
+                  {busyAction === 'storyboard' ? 'Regenerando plan...' : '↻ Regenerar plan visual'}
+                </button>
+              </div>
               <VisualStyleGuidePanel
                 guide={project.visual_style_guide}
                 regenerating={busyAction === 'style-guide'}
@@ -211,7 +251,7 @@ export default function Editor() {
                 <button
                   key={style.id}
                   onClick={() => api.updateProject(project.id, { graphics_style: style.id }).then(refresh)}
-                  className={`flex items-center gap-1.5 font-mono text-xs px-2.5 py-1 rounded-full border transition ${
+                  className={`flex items-center gap-1.5 font-mono text-xs px-2.5 py-1 rounded-full border transition cursor-pointer ${
                     project.graphics_style === style.id
                       ? 'border-signal text-signal'
                       : 'border-line text-muted hover:border-signal-dim'
@@ -223,21 +263,35 @@ export default function Editor() {
               ))}
             </div>
 
-            {/* Ahora el botón no desaparece: permite regenerar todo si ya están listos */}
-            <button
-              onClick={() => run('provision', () => api.provision(project.id))}
-              disabled={busyAction === 'provision' || busy}
-              className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition"
-            >
-              {busyAction === 'provision' || project.status === 'provisioning'
-                ? 'Consiguiendo material...'
-                : allProvisioned
-                ? '↻ Regenerar todo'
-                : 'Conseguir material'}
-            </button>
+            {/* 🟢 PEGA AQUÍ TU BLOQUE: */}
+            {project.status === 'provisioning' ? (
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-xs text-signal animate-pulse">
+                  Generando lote...
+                </span>
+                <button
+                  onClick={() =>
+                    api.updateProject(project.id, { status: 'draft' } as any)
+                      .then(() => run('provision', () => api.provision(project.id)))
+                  }
+                  className="bg-signal text-ink font-medium text-xs px-3 py-1.5 rounded-md hover:brightness-110 transition cursor-pointer"
+                  title="Si el proceso se detuvo, pulsa para reanudar el lote"
+                >
+                  ↻ Reanudar lote
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => run('provision', () => api.provision(project.id))}
+                disabled={busyAction === 'provision' || busy}
+                className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition cursor-pointer"
+              >
+                {allProvisioned ? '↻ Regenerar todo' : 'Conseguir material'}
+              </button>
+            )}
           </div>
 
-          < StoryboardGrid projectId={project.id} storyboard={project.storyboard ?? []} assets={assets} onRetried={refresh} />
+          <StoryboardGrid projectId={project.id} storyboard={project.storyboard ?? []} assets={assets} onRetried={refresh} />
         </StepCard>
 
         {/* 6. Montaje */}
@@ -249,7 +303,7 @@ export default function Editor() {
               onChange={(e) =>
                 api.updateProject(project.id, { bgm_category: e.target.value } as any).then(refresh)
               }
-              className="bg-panel border border-line rounded px-2.5 py-1 text-xs font-mono text-paper outline-none focus:border-signal-dim"
+              className="bg-panel border border-line rounded px-2.5 py-1 text-xs font-mono text-paper outline-none focus:border-signal-dim cursor-pointer"
             >
               <option value="documental">Documental / Solemne</option>
               <option value="suspense">Tensión / Misterio</option>
@@ -265,7 +319,7 @@ export default function Editor() {
                 <button
                   onClick={() => run('render', () => api.render(project.id))}
                   disabled={busyAction === 'render'}
-                  className="font-mono text-xs text-muted hover:text-signal transition"
+                  className="font-mono text-xs text-muted hover:text-signal transition cursor-pointer"
                 >
                   {busyAction === 'render' ? 'Montando...' : '↻ Volver a montar vídeo'}
                 </button>
@@ -283,7 +337,7 @@ export default function Editor() {
             <button
               onClick={() => run('render', () => api.render(project.id))}
               disabled={busyAction === 'render' || !allProvisioned}
-              className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition"
+              className="bg-signal text-ink font-medium text-sm px-3 py-1.5 rounded-md disabled:opacity-40 hover:brightness-110 transition cursor-pointer"
             >
               {busyAction === 'render' ? 'Montando...' : 'Montar y exportar'}
             </button>
@@ -317,7 +371,7 @@ function ReferenceForm({
       <button
         onClick={() => onAnalyze(url)}
         disabled={disabled || loading || !url.trim()}
-        className="bg-signal text-ink font-medium text-sm px-3 py-2 rounded-md disabled:opacity-40 hover:brightness-110 transition whitespace-nowrap"
+        className="bg-signal text-ink font-medium text-sm px-3 py-2 rounded-md disabled:opacity-40 hover:brightness-110 transition whitespace-nowrap cursor-pointer"
       >
         {loading ? 'Analizando...' : 'Analizar'}
       </button>
@@ -341,7 +395,7 @@ function VoicePicker({
         <button
           key={v.id}
           onClick={() => onSelect(v.id)}
-          className={`text-left border rounded-md px-3 py-2 transition ${
+          className={`text-left border rounded-md px-3 py-2 transition cursor-pointer ${
             selected === v.id ? 'border-signal' : 'border-line hover:border-signal-dim'
           }`}
         >
